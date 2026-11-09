@@ -1,0 +1,70 @@
+# Legacy subsystem stack: Paperless-ngx (with the ACL plugin installed),
+# its broker and its own database. The services that the plugin talks to
+# (ACL, OCR, RabbitMQ, MinIO, Keycloak, Kong) live in the ocr-service
+# repository and join through the shared "capstone-network" Docker network.
+#
+# Usage:
+#   cp .env.example .env   # fill in PAPERLESS_SECRET_KEY and ACL credentials
+#   docker compose up -d --build
+#   docker compose logs -f webserver
+services:
+  broker:
+    image: docker.io/valkey/valkey:9-alpine
+    volumes:
+      - redisdata:/data
+    networks:
+      - legacy
+
+  db:
+    image: docker.io/postgres:16-alpine
+    environment:
+      POSTGRES_DB: paperless
+      POSTGRES_USER: paperless
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-paperless}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    networks:
+      - legacy
+
+  webserver:
+    build: .
+    depends_on:
+      - broker
+      - db
+    ports:
+      - "8001:8000"
+    volumes:
+      - data:/usr/src/paperless/data
+      - media:/usr/src/paperless/media
+      - ./export:/usr/src/paperless/export
+      - ./consume:/usr/src/paperless/consume
+    env_file: .env
+    environment:
+      PAPERLESS_REDIS: redis://broker:6379
+      PAPERLESS_DBHOST: db
+      # Enable remote-capable parsers for every document so the plugin is
+      # eligible (uses_remote_service=True). Without this, only workflow-
+      # flagged documents can reach the ACL.
+      PAPERLESS_REMOTE_OCR_MODE: ${PAPERLESS_REMOTE_OCR_MODE:-always}
+      # Plugin configuration (read by paperless_acl_parser.config).
+      PAPERLESS_ACL_URL: ${PAPERLESS_ACL_URL:-http://acl:3010}
+      PAPERLESS_ACL_TOKEN: ${PAPERLESS_ACL_TOKEN:-}
+      PAPERLESS_ACL_SCORE: ${PAPERLESS_ACL_SCORE:-20}
+      PAPERLESS_ACL_TIMEOUT: ${PAPERLESS_ACL_TIMEOUT:-60}
+      # Poll instead of inotify so document intake is deterministic.
+      PAPERLESS_CONSUMER_POLLING: "5"
+    networks:
+      - legacy
+      - capstone
+
+networks:
+  legacy:
+  capstone:
+    name: capstone-network
+    external: true
+
+volumes:
+  data:
+  media:
+  pgdata:
+  redisdata:

@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+build/
+dist/
+
+# Secrets and local config
+.env
+
+# Paperless runtime volumes (mounted locally during development)
+consume/
+export/
+data/
+media/
+
+# OS / editors
+.DS_Store
+Thumbs.db
+.idea/
+*.swp
