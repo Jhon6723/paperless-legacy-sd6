@@ -14,7 +14,6 @@ paperless-legacy/
   pyproject.toml                # Paquete Python (entry point paperless_ngx.parsers)
   src/paperless_acl_parser/     # Plugin: config.py + parser.py
   tests/                        # Suite pytest del plugin
-  demo/run_poc.py               # Harness standalone de descubrimiento por entry points
 ```
 
 ## Cómo funciona el plugin
@@ -62,7 +61,7 @@ pip install -e ".[test]"
 pytest
 ```
 
-El harness standalone demo/run_poc.py replica el mecanismo real de descubrimiento de parsers de Paperless-ngx (importlib.metadata + regla del score más alto) y sirve para depurar fuera del monolito.
+El paquete se instala con pip install . (o -e para desarrollo); el entry point paperless_ngx.parsers queda registrado y el worker de Celery de Paperless-ngx lo descubre con la misma regla de importlib.metadata + score más alto que usa el monolito para sus parsers internos.
 
 ## Relación con el resto del sistema
 

@@ -26,7 +26,7 @@ def _clean_env(monkeypatch):
 @pytest.fixture
 def enabled_env(monkeypatch):
     monkeypatch.setenv("PAPERLESS_ACL_URL", "http://acl:3010")
-    monkeypatch.setenv("PAPERLESS_ACL_TOKEN", "poc-acl-token")
+    monkeypatch.setenv("PAPERLESS_ACL_TOKEN", "test-acl-token")
     monkeypatch.setenv("PAPERLESS_ACL_SCORE", "20")
 
 
@@ -103,7 +103,7 @@ def test_parse_posts_payload_and_headers(enabled_env, document, monkeypatch):
         request = captured["request"]
         assert request.full_url == "http://acl:3010/acl/v1/parse"
         assert request.get_method() == "POST"
-        assert request.get_header("Authorization") == "Bearer poc-acl-token"
+        assert request.get_header("Authorization") == "Bearer test-acl-token"
         assert request.get_header("Content-type") == "application/json"
 
         correlation = request.get_header("X-correlation-id")
