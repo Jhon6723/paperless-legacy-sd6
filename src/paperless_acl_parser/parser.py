@@ -1,0 +1,351 @@
+"""AclOcrParser — thin parser plugin that forwards parsing to the OCR ACL.
+
+Implements the Paperless-ngx ParserProtocol contract. It contains no OCR or
+business logic: it only translates the synchronous parse() call into one HTTP
+request against the ACL's legacy-facing endpoint (POST /acl/v1/parse) and maps
+the response back into the parser state (text, archive, page count).
+
+All translation between the legacy model and the new OCR service model
+(job lifecycle, options DTO, error codes) happens inside the ACL — that is
+what makes this plugin "thin" (option B in the architecture evaluation).
+
+Every request carries a generated correlation_id (header and payload) so the
+document can be traced across the ACL, the OCR service and RabbitMQ, plus an
+external_reference derived from the document file name for legacy traceability.
+
+Rollback (Strangler Fig): the parser score controls selection. Unset
+PAPERLESS_ACL_URL or set PAPERLESS_ACL_SCORE=0 and score() returns None, so
+the registry picks the built-in parser again — no code change needed.
+
+Inside Paperless-ngx this module reuses the real ParseError, SCRATCH_DIR and
+the shared thumbnail/metadata helpers. Outside the application (standalone
+harness) it degrades to local fallbacks so it can be exercised without a
+running monolith.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import logging
+import shutil
+import tempfile
+import urllib.error
+import urllib.request
+import uuid
+from pathlib import Path
+from typing import TYPE_CHECKING
+from typing import Self
+
+from paperless_acl_parser.config import AclConfig
+
+if TYPE_CHECKING:
+    import datetime
+    from types import TracebackType
+
+    from paperless.parsers import MetadataEntry
+    from paperless.parsers import ParserContext
+
+logger = logging.getLogger("paperless.parsing.acl")
+
+try:
+    from documents.parsers import ParseError
+except ImportError:  # standalone harness (no Paperless on sys.path)
+    class ParseError(Exception):  # type: ignore[no-redef]
+        """Fallback matching the signature of documents.parsers.ParseError."""
+
+
+_SUPPORTED_MIME_TYPES: dict[str, str] = {
+    "application/pdf": ".pdf",
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/tiff": ".tiff",
+    "image/bmp": ".bmp",
+    "image/gif": ".gif",
+    "image/webp": ".webp",
+}
+
+# Stable error codes returned by the ACL parse contract. Every code must end
+# up as a ParseError so Paperless never stores a silently empty document.
+_KNOWN_ERROR_CODES: frozenset[str] = frozenset({
+    "UNSUPPORTED_MEDIA_TYPE",
+    "FILE_TOO_LARGE",
+    "ENCRYPTED_PDF",
+    "OCR_TIMEOUT",
+    "ENGINE_UNAVAILABLE",
+    "INTERNAL",
+    "INVALID_REQUEST",
+})
+
+# 1x1 white WebP — only used by the standalone fallback thumbnail.
+_PLACEHOLDER_WEBP = base64.b64decode(
+    "UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEADsD+JaQAA3AAAAAA"
+)
+
+
+def _scratch_dir() -> Path:
+    """Paperless SCRATCH_DIR when running inside the app, else system temp."""
+    try:
+        from django.conf import settings
+
+        scratch = Path(settings.SCRATCH_DIR)
+        scratch.mkdir(parents=True, exist_ok=True)
+        return scratch
+    except Exception:
+        return Path(tempfile.gettempdir())
+
+
+class AclOcrParser:
+    """Parse documents by delegating to the OCR anti-corruption layer."""
+
+    name: str = "ACL OCR Parser"
+    version: str = "0.2.0"
+    author: str = "Capstone team - group-01"
+    url: str = (
+        "https://gitlab.com/jala-university1/cohort-3/"
+        "ES.CSSD-365.GA.T2.26.M2/SE/group-01/paperless-legacy"
+    )
+
+    uses_remote_service: bool = True
+
+    # ------------------------------------------------------------------
+    # Class methods
+    # ------------------------------------------------------------------
+
+    @classmethod
+    def supported_mime_types(cls) -> dict[str, str]:
+        return _SUPPORTED_MIME_TYPES
+
+    @classmethod
+    def score(
+        cls,
+        mime_type: str,
+        filename: str,
+        path: Path | None = None,
+    ) -> int | None:
+        """Return the configured score, or None to stay out of the registry.
+
+        None means the built-in parsers win — this is the Strangler rollback.
+        """
+        config = AclConfig.from_env()
+        if not config.enabled or mime_type not in _SUPPORTED_MIME_TYPES:
+            return None
+        return config.score
+
+    # ------------------------------------------------------------------
+    # Properties
+    # ------------------------------------------------------------------
+
+    @property
+    def can_produce_archive(self) -> bool:
+        return True
+
+    @property
+    def requires_pdf_rendition(self) -> bool:
+        return False
+
+    # ------------------------------------------------------------------
+    # Lifecycle
+    # ------------------------------------------------------------------
+
+    def __init__(self, logging_group: object = None) -> None:
+        self._tempdir = Path(
+            tempfile.mkdtemp(prefix="paperless-acl-", dir=_scratch_dir()),
+        )
+        self._logging_group = logging_group
+        self._text: str = ""
+        self._archive_path: Path | None = None
+        self._page_count: int | None = None
+        self._job_id: str | None = None
+        self._correlation_id: str | None = None
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        logger.debug("Cleaning up temporary directory %s", self._tempdir)
+        shutil.rmtree(self._tempdir, ignore_errors=True)
+
+    # ------------------------------------------------------------------
+    # Core parsing interface
+    # ------------------------------------------------------------------
+
+    def configure(self, context: ParserContext) -> None:
+        pass
+
+    def parse(
+        self,
+        document_path: Path,
+        mime_type: str,
+        *,
+        produce_archive: bool = True,
+    ) -> None:
+        config = AclConfig.from_env()
+        if not config.enabled or config.url is None:
+            raise ParseError(
+                "[ENGINE_UNAVAILABLE] ACL parser is not configured "
+                "(PAPERLESS_ACL_URL / PAPERLESS_ACL_SCORE)",
+            )
+
+        self._correlation_id = str(uuid.uuid4())
+        payload = {
+            "filename": Path(document_path).name,
+            "mime_type": mime_type,
+            "external_reference": Path(document_path).name,
+            "correlation_id": self._correlation_id,
+            "document_base64": base64.b64encode(
+                Path(document_path).read_bytes(),
+            ).decode("ascii"),
+            "options": {
+                "produce_archive": produce_archive,
+                **self._legacy_ocr_options(),
+            },
+        }
+        response = self._post_parse(config, payload)
+
+        self._job_id = response.get("job_id")
+        self._text = response.get("text") or ""
+        self._page_count = response.get("page_count")
+
+        archive_b64 = response.get("archive_base64")
+        if archive_b64:
+            self._archive_path = self._tempdir / "archive.pdf"
+            self._archive_path.write_bytes(base64.b64decode(archive_b64))
+
+        for warning in response.get("warnings") or []:
+            logger.warning("ACL warning for %s: %s", document_path, warning)
+
+    def _legacy_ocr_options(self) -> dict:
+        """Best-effort mapping of Django OCR settings to the options DTO."""
+        try:
+            from django.conf import settings
+
+            return {
+                "ocr_mode": getattr(settings, "OCR_MODE", "auto"),
+                "language": getattr(settings, "OCR_LANGUAGE", "spa"),
+                "archive_file_generation": getattr(
+                    settings,
+                    "OCR_OUTPUT_TYPE",
+                    "pdf",
+                ),
+            }
+        except Exception:
+            return {
+                "ocr_mode": "auto",
+                "language": "spa",
+                "archive_file_generation": "pdf",
+            }
+
+    def _post_parse(self, config: AclConfig, payload: dict) -> dict:
+        body = json.dumps(payload).encode("utf-8")
+        request = urllib.request.Request(
+            f"{config.url}/acl/v1/parse",
+            data=body,
+            method="POST",
+            headers={
+                "content-type": "application/json",
+                "x-correlation-id": self._correlation_id or "",
+                **(
+                    {"authorization": f"Bearer {config.token}"}
+                    if config.token
+                    else {}
+                ),
+            },
+        )
+        try:
+            with urllib.request.urlopen(
+                request,
+                timeout=config.timeout_s,
+            ) as response:
+                return json.loads(response.read())
+        except urllib.error.HTTPError as e:
+            code, message = self._read_error(e)
+            raise ParseError(f"[{code}] {message}") from e
+        except urllib.error.URLError as e:
+            raise ParseError(
+                f"[ENGINE_UNAVAILABLE] ACL unreachable at {config.url}: "
+                f"{e.reason}",
+            ) from e
+        except (TimeoutError, ConnectionError) as e:
+            raise ParseError(
+                f"[OCR_TIMEOUT] ACL did not respond within "
+                f"{config.timeout_s}s",
+            ) from e
+
+    @staticmethod
+    def _read_error(e: urllib.error.HTTPError) -> tuple[str, str]:
+        try:
+            error = json.loads(e.read() or b"{}").get("error", {})
+            code = str(error.get("code", "INTERNAL"))
+            if code not in _KNOWN_ERROR_CODES:
+                code = "INTERNAL"
+            return code, str(error.get("message", str(e)))
+        except Exception:
+            return "INTERNAL", str(e)
+
+    # ------------------------------------------------------------------
+    # Result accessors
+    # ------------------------------------------------------------------
+
+    def get_text(self) -> str:
+        return self._text
+
+    def get_date(self) -> datetime.datetime | None:
+        return None
+
+    def get_archive_path(self) -> Path | None:
+        return self._archive_path
+
+    def get_page_count(
+        self,
+        document_path: Path,
+        mime_type: str,
+    ) -> int | None:
+        if self._page_count is not None:
+            return self._page_count
+        if mime_type != "application/pdf":
+            return None
+        try:
+            from paperless.parsers.utils import get_page_count_for_pdf
+
+            return get_page_count_for_pdf(document_path, log=logger)
+        except Exception:
+            return None
+
+    # ------------------------------------------------------------------
+    # Thumbnail and metadata
+    # ------------------------------------------------------------------
+
+    def get_thumbnail(self, document_path: Path, mime_type: str) -> Path:
+        try:
+            from documents.parsers import make_thumbnail_from_pdf
+
+            return make_thumbnail_from_pdf(
+                self._archive_path or document_path,
+                self._tempdir,
+                self._logging_group,
+            )
+        except ImportError:
+            # Standalone harness: emit a placeholder so callers get a file.
+            thumb = self._tempdir / "thumb.webp"
+            thumb.write_bytes(_PLACEHOLDER_WEBP)
+            return thumb
+
+    def extract_metadata(
+        self,
+        document_path: Path,
+        mime_type: str,
+    ) -> list[MetadataEntry]:
+        if mime_type != "application/pdf":
+            return []
+        try:
+            from paperless.parsers.utils import extract_pdf_metadata
+
+            return extract_pdf_metadata(document_path, log=logger)
+        except ImportError:
+            return []

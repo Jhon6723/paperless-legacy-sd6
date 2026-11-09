@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "paperless-acl-parser"
+version = "0.2.0"
+description = "Thin Paperless-ngx parser plugin that forwards parsing to the OCR anti-corruption layer"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+test = ["pytest>=8.0"]
+
+[project.entry-points."paperless_ngx.parsers"]
+acl_ocr = "paperless_acl_parser.parser:AclOcrParser"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

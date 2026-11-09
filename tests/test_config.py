@@ -1,0 +1,63 @@
+"""AclConfig environment parsing and enablement rules."""
+
+from paperless_acl_parser.config import AclConfig
+
+
+def _env(monkeypatch, **overrides):
+    for key in (
+        "PAPERLESS_ACL_URL",
+        "PAPERLESS_ACL_TOKEN",
+        "PAPERLESS_ACL_TIMEOUT",
+        "PAPERLESS_ACL_SCORE",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    for key, value in overrides.items():
+        monkeypatch.setenv(key, value)
+
+
+def test_defaults_when_env_is_empty(monkeypatch):
+    _env(monkeypatch)
+    config = AclConfig.from_env()
+    assert config.url is None
+    assert config.score == 20
+    assert config.timeout_s == 60.0
+    assert not config.enabled
+
+
+def test_enabled_with_url_and_default_score(monkeypatch):
+    _env(monkeypatch, PAPERLESS_ACL_URL="http://acl:3010/")
+    config = AclConfig.from_env()
+    assert config.url == "http://acl:3010"  # trailing slash stripped
+    assert config.enabled
+
+
+def test_score_zero_disables(monkeypatch):
+    _env(monkeypatch, PAPERLESS_ACL_URL="http://acl:3010", PAPERLESS_ACL_SCORE="0")
+    config = AclConfig.from_env()
+    assert config.score is None
+    assert not config.enabled
+
+
+def test_score_none_and_off_disable(monkeypatch):
+    for value in ("none", "off"):
+        _env(monkeypatch, PAPERLESS_ACL_URL="http://acl:3010", PAPERLESS_ACL_SCORE=value)
+        assert not AclConfig.from_env().enabled
+
+
+def test_lower_score_controls_rollout(monkeypatch):
+    _env(monkeypatch, PAPERLESS_ACL_URL="http://acl:3010", PAPERLESS_ACL_SCORE="5")
+    config = AclConfig.from_env()
+    assert config.score == 5
+    assert config.enabled
+
+
+def test_token_and_timeout_parsed(monkeypatch):
+    _env(
+        monkeypatch,
+        PAPERLESS_ACL_URL="http://acl:3010",
+        PAPERLESS_ACL_TOKEN="secret",
+        PAPERLESS_ACL_TIMEOUT="120",
+    )
+    config = AclConfig.from_env()
+    assert config.token == "secret"
+    assert config.timeout_s == 120.0
