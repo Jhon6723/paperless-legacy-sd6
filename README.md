@@ -19,6 +19,7 @@ paperless-legacy/
   ci/smoke_check.py              # Verificación del plugin en la imagen real
   ci/publish.sh                 # Promoción por digest y política de alias
   docs/decisions.md              # Decisiones y límites del pipeline
+  docs/pipeline-ci-cd.md         # Documentación detallada del pipeline
 ```
 
 ## Cómo funciona el plugin
@@ -47,7 +48,7 @@ Los pipelines de ramas y Merge Requests del propio proyecto publican el tag por 
 | develop | Solo un pipeline exitoso de la rama develop. |
 | latest | Solo un pipeline exitoso de la rama main. |
 
-Para un despliegue reproducible se debe usar la referencia por digest de publication.env, no un alias mutable. El Dockerfile fija la base oficial de Paperless-ngx 3.2.1 por digest; su actualización requiere un cambio revisado. Las decisiones y el alcance revisado de la issue #2 están en [`docs/decisions.md`](docs/decisions.md).
+Para un despliegue reproducible se debe usar la referencia por digest de publication.env, no un alias mutable. El Dockerfile fija la base oficial de Paperless-ngx 3.2.1 por digest; su actualización requiere un cambio revisado. Las decisiones y el alcance revisado de la issue #2 están en [`docs/decisions.md`](docs/decisions.md), y el detalle completo del flujo, verificaciones, tags y requisitos en [`docs/pipeline-ci-cd.md`](docs/pipeline-ci-cd.md).
 
 ### Requisitos de GitLab
 
