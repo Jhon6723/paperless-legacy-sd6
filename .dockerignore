@@ -1,0 +1,6 @@
+**
+!Dockerfile
+!pyproject.toml
+!src/
+!src/paperless_acl_parser/
+!src/paperless_acl_parser/*.py
