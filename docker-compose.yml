@@ -27,6 +27,7 @@ services:
       - legacy
 
   webserver:
+    image: ${PAPERLESS_IMAGE:-capstone/paperless-ngx-acl:local}
     build: .
     depends_on:
       - broker
