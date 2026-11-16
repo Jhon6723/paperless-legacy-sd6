@@ -1,18 +1,19 @@
 # Pipeline CI/CD de la imagen Paperless-ngx + plugin
 
-Este documento describe el estado completado del repositorio y el funcionamiento detallado del pipeline definido en `.gitlab-ci.yml`. Complementa al README (guía de uso) y a `docs/decisions.md` (decisión CI-001 y sus motivos).
+Este documento describe el estado del repositorio y el funcionamiento detallado del pipeline definido en `.gitlab-ci.yml`. Complementa al README (guía de uso) y a `docs/decisions.md` (decisiones CI-001 y CI-002).
 
 ## Estado completado (issue #2)
 
 | Componente | Estado | Evidencia |
 | --- | --- | --- |
 | Plugin delgado `paperless_acl_parser` | Completo (issue #1) | ParserProtocol completo, mapeo de los 7 códigos de error a ParseError, rollback por score |
-| Suite pytest | Completa | 21 tests en verde: 16 del plugin + 5 de la política de publicación |
+| Suite pytest | Ampliada para #51 | 29 tests: 16 del plugin, 5 de publicación y 8 del runner HTTP |
 | Imagen Docker extendida | Completa | Dockerfile sobre Paperless-ngx 3.2.1 fijada por digest, plugin instalado por pip |
 | Stack legado local | Completo | docker-compose.yml con Paperless + Valkey + PostgreSQL y doble palanca de habilitación |
 | Pipeline build -> test -> deploy | En producción | Primer pipeline de MR en verde (pipeline 3047592164, 2026-11-10) |
 | Imagen en el Registry | Publicada | Tag por commit y referencia por digest verificables en el Container Registry del proyecto |
 | Validación E2E de Strangler Fig | Fuera de alcance | Retirada de la issue #2 por decisión del usuario |
+| Contratos HTTP del legado (#51) | Implementados y ejecutados localmente | 16 escenarios HTTP y 5 pruebas negativas de esquemas; el nuevo job aún debe ejecutarse en GitLab |
 
 ## Vista general del flujo
 
@@ -27,14 +28,14 @@ push o Merge Request (mismo proyecto)
 │  emite CANDIDATE_IMAGE=<repo>/ci@sha256:... (dotenv)    │
 └──────────────────────────────────────────────────────────┘
         │
-        ▼ (dos jobs en paralelo, ambos bloqueantes)
+        ▼ (tres jobs en paralelo, todos bloqueantes)
 ┌─ test ──────────────────────────────────────────────────┐
-│ unit_tests        │ smoke_image                         │
-│  pytest (21)      │  pull de la candidata por digest    │
-│  en python:slim   │  ejecuta ci/smoke_check.py dentro   │
-│  sin Docker       │  de la imagen real, sin red         │
+│ unit_tests: pytest (29), sin Docker                      │
+│ smoke_image: plugin en la candidata, sin red             │
+│ http_integration: API real de la candidata               │
+│   PostgreSQL + Valkey efímeros y LiveServerTestCase       │
 └──────────────────────────────────────────────────────────┘
-        │ solo si ambos pasan
+        │ solo si todos pasan
         ▼
 ┌─ deploy ────────────────────────────────────────────────┐
 │ publish_image -> ci/publish.sh                          │
@@ -68,16 +69,17 @@ No existen pipelines de tags. En la práctica esto significa que cada cambio en 
 - Sube la candidata al repositorio auxiliar `<proyecto>/ci` con tag `<pipeline_id>-<job_id>`. Este repositorio es un buffer interno entre jobs: las candidatas no son artefactos de consumo.
 - Emite candidate.env como artifact dotenv con CANDIDATE_IMAGE=<repo>/ci@sha256:<digest>. Los jobs posteriores referencian el digest, nunca el tag, para que un tag sobrescrito no pueda cambiar lo que se verifica.
 
-## Stage test: dos verificaciones bloqueantes
+## Stage test: tres verificaciones bloqueantes
 
 ### unit_tests
 
-- Corre en python:3.12-slim, sin servicio Docker y con dependencies: [] para no esperar al build.
+- Corre en python:3.12-slim, sin servicio Docker y con dependencies: [] para no descargar artifacts del build. Se conserva el orden de stages.
 - Instala el paquete con el extra test y ejecuta pytest con salida JUnit (report.xml) que GitLab muestra en la pestaña de tests del MR.
-- Contenido (21 tests):
+- Contenido (29 tests):
   - tests/test_config.py: parseo de variables PAPERLESS_ACL_*, reglas de habilitación y valores de rollback.
   - tests/test_parser.py: selección por score, contrato HTTP contra la ACL (con urlopen simulado, sin red), mapeo de todos los códigos de error del contrato y de fallos de red a ParseError.
   - tests/test_publication.py: la lógica de ci/publish.sh con un ejecutable docker simulado. Verifica que la promoción usa el digest exacto, que los alias develop/latest solo se publican desde sus ramas, y que un digest que no coincide aborta sin publicar nada.
+  - tests/test_http_runner.py: ownership de la limpieza, errores Docker, readiness, aislamiento y protección de evidencias existentes, sin iniciar contenedores.
 
 ### smoke_image
 
@@ -90,9 +92,21 @@ No existen pipelines de tags. En la práctica esto significa que cada cambio en 
   5. Con PAPERLESS_ACL_URL y SCORE=20 comprueba que score() devuelve 20; con SCORE=0 comprueba que devuelve None.
 - Limitación documentada: no evalúa la resolución entre todos los parsers (los parsers remotos internos consultan la configuración en base de datos) ni la ingesta real desde la SPA. Esa validación E2E quedó fuera del alcance de la issue.
 
+### http_integration
+
+- Añadido para ocr-service#51. Descarga CANDIDATE_IMAGE por digest y ejecuta `ci/http_integration.py` con seed 51.
+- Instala Python 3 mediante apk en el job Docker CLI; las dependencias Django/jsonschema de las pruebas proceden de la candidata, no del host.
+- Crea contenedores y una red interna exclusivos para Paperless, PostgreSQL 16 y Valkey 9. No publica puertos ni reutiliza el Compose o sus volúmenes.
+- Transfiere las pruebas y recupera informes mediante Docker cp, sin bind mounts. Esto también funciona cuando el daemon Docker-in-Docker no comparte el filesystem del job.
+- Ejercita rutas, permisos, Token authentication, serializers y modelos originales mediante sockets HTTP. Comprueba los códigos 200/201/204/400/401/403/404/500 y esquemas Draft 2020-12.
+- La subida devuelve 200 y encola una tarea real; no hay consumidor Celery ni OCR remoto. El plugin está instalado pero deshabilitado solo en esta suite.
+- El 500 proviene de un fallo SQL inducido en pruebas. Se valida el HTML genérico real del legado sin sustituirlo por un error JSON artificial.
+- Genera JUnit, matriz ejecutada, resultados estructurados, versiones/hashes y logs. La ausencia de casos, tests omitidos y errores de ejecución producen un estado no exitoso.
+- La configuración del job está preparada; su validación en GitLab requiere publicar esta rama y ejecutar el pipeline. La verificación local no se presenta como un pipeline remoto aprobado.
+
 ## Stage deploy: publish_image y ci/publish.sh
 
-- Solo corre si unit_tests y smoke_image terminan en verde; ninguno tiene allow_failure.
+- Solo corre si unit_tests, smoke_image y http_integration terminan en verde; ninguno tiene allow_failure.
 - dependencies: build_image hereda solo el dotenv CANDIDATE_IMAGE; la imagen no se reconstruye ni se copia como artifact.
 - interruptible: false y resource_group: registry-publication serializan las publicaciones para evitar carreras sobre los alias.
 - El script hace, en orden:
@@ -127,6 +141,7 @@ El pipeline del MR !2 ya publicó su primer artefacto consumible: tag por commit
 | --- | --- | --- | --- |
 | candidate.env (dotenv) | build_image | Digest de la candidata | 1 semana |
 | report.xml (junit) | unit_tests | Resultados pytest | 1 semana |
+| `.artifacts/http-51/ci/` | http_integration | JUnit, matriz ejecutada, resultados, metadatos y logs | 1 semana |
 | publication.env | publish_image | Tag y digest publicados | 1 semana |
 
 La caducidad aplica a los artifacts del job, no a las imágenes del Registry. Las candidatas del repositorio ci permanecen hasta configurar una política de limpieza (tarea operativa pendiente, fuera de esta issue).
@@ -134,7 +149,7 @@ La caducidad aplica a los artifacts del job, no a las imágenes del Registry. La
 ## Requisitos de infraestructura
 
 - Runners de GitLab.com con tag saas-linux-small-amd64 (declarado en default:tags) y minutos de compute disponibles.
-- Docker-in-Docker con TLS para los tres jobs que extienden .docker.
+- Docker-in-Docker con TLS para los cuatro jobs que extienden .docker.
 - Container Registry habilitado en el proyecto.
 - Una corrida completa tarda unos 4 minutos en los runners compartidos (la descarga inicial de la base de ~3,5 GB domina el build; las capas propias son milimétricas).
 
@@ -155,6 +170,8 @@ docker run --rm -i --network none --entrypoint python \
 
 # Equivalente a la política de publish.sh (sin Docker real)
 python -m pytest tests/test_publication.py -v
+
+python3 ci/http_integration.py --seed 51
 ```
 
 ## Mapa de archivos del pipeline
@@ -163,9 +180,11 @@ python -m pytest tests/test_publication.py -v
 | --- | --- |
 | `.gitlab-ci.yml` | Definición de stages, jobs, reglas de workflow y artifacts |
 | `ci/smoke_check.py` | Verificación del plugin instalado dentro de la imagen real |
+| `ci/http_integration.py` | Orquestación efímera y recuperación de evidencias HTTP |
+| `integration_tests/` | Aplicación de pruebas HTTP y esquemas del contrato real |
 | `ci/publish.sh` | Promoción por digest, verificación y política de alias |
 | `tests/test_publication.py` | Tests unitarios de publish.sh con Docker simulado |
 | `.dockerignore` | Contexto de build reducido al paquete del plugin |
 | `Dockerfile` | Imagen extendida sobre Paperless-ngx fijada por digest |
-| `docs/decisions.md` | Decisión CI-001: motivos, cambio de alcance y límites |
+| `docs/decisions.md` | Decisiones CI-001 y CI-002: motivos, alcance y límites |
 | `README.md` | Guía de uso: pipeline, consumo de la imagen, rollback |
