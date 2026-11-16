@@ -13,7 +13,7 @@ Este documento describe el estado del repositorio y el funcionamiento detallado 
 | Pipeline build -> test -> deploy | En producción | Primer pipeline de MR en verde (pipeline 3047592164, 2026-11-10) |
 | Imagen en el Registry | Publicada | Tag por commit y referencia por digest verificables en el Container Registry del proyecto |
 | Validación E2E de Strangler Fig | Fuera de alcance | Retirada de la issue #2 por decisión del usuario |
-| Contratos HTTP del legado (#51) | Implementados y ejecutados localmente | 16 escenarios HTTP y 5 pruebas negativas de esquemas; el nuevo job aún debe ejecutarse en GitLab |
+| Contratos HTTP del legado (#51) | Verificados localmente y en GitLab | 16 escenarios HTTP y 5 pruebas negativas de esquemas; pipeline 3071893937 exitoso para el commit 5b8b899 |
 
 ## Vista general del flujo
 
@@ -102,7 +102,7 @@ No existen pipelines de tags. En la práctica esto significa que cada cambio en 
 - La subida devuelve 200 y encola una tarea real; no hay consumidor Celery ni OCR remoto. El plugin está instalado pero deshabilitado solo en esta suite.
 - El 500 proviene de un fallo SQL inducido en pruebas. Se valida el HTML genérico real del legado sin sustituirlo por un error JSON artificial.
 - Genera JUnit, matriz ejecutada, resultados estructurados, versiones/hashes y logs. La ausencia de casos, tests omitidos y errores de ejecución producen un estado no exitoso.
-- La configuración del job está preparada; su validación en GitLab requiere publicar esta rama y ejecutar el pipeline. La verificación local no se presenta como un pipeline remoto aprobado.
+- La ejecución remota está verificada en el [pipeline 3071893937](https://gitlab.com/jala-university1/cohort-3/ES.CSSD-365.GA.T2.26.M2/SE/group-01/paperless-legacy/-/pipelines/3071893937), del commit 5b8b899: build_image, unit_tests, smoke_image, http_integration y publish_image terminaron correctamente. Esto acredita ese commit, no el recorrido completo ACL/OCR ni la aprobación de un MR.
 
 ## Stage deploy: publish_image y ci/publish.sh
 
