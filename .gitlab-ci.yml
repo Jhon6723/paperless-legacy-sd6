@@ -72,6 +72,23 @@ smoke_image:
       --env PAPERLESS_SECRET_KEY=ci-smoke-check-only
       "$CANDIDATE_IMAGE" - < ci/smoke_check.py
 
+http_integration:
+  extends: .docker
+  stage: test
+  dependencies:
+    - build_image
+  script:
+    - apk add --no-cache python3
+    - docker pull "$CANDIDATE_IMAGE"
+    - python3 ci/http_integration.py --image "$CANDIDATE_IMAGE" --seed 51 --artifacts-dir .artifacts/http-51/ci
+  artifacts:
+    when: always
+    paths:
+      - .artifacts/http-51/ci/
+    reports:
+      junit: .artifacts/http-51/ci/junit.xml
+    expire_in: 1 week
+
 publish_image:
   extends: .docker
   stage: deploy

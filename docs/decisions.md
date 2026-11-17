@@ -30,3 +30,12 @@ El stage test ejecuta pytest y verifica el plugin instalado dentro de la candida
 Se requieren runners compatibles con Docker-in-Docker privilegiado y TLS. No se modifican runners, permisos, cuotas ni políticas de limpieza automáticamente. Las candidatas deben gestionarse después mediante una política de retención acordada; no se borran imágenes como parte de esta implementación.
 
 La conmutación de configuración no exige reconstruir la imagen, pero cambiar `.env` requiere recrear el contenedor para actualizar sus variables de entorno. La documentación anterior que prometía aplicar ese cambio sin reiniciar el proceso se corrige en `README.md`.
+
+## CI-002: Contratos HTTP del legado para ocr-service#51
+
+- La historia se sigue en ocr-service, pero la suite específica vive en paperless-legacy porque ejercita la API Django que consume la SPA existente. No se incorpora código del legado dentro del servicio OCR.
+- Se usa LiveServerTestCase con HTTP real, PostgreSQL y Valkey efímeros. No se sustituyen las vistas, autenticación ni serializers del monolito; el fallo 500 se induce únicamente en una operación del adaptador de base de datos dentro del test.
+- Se respeta la API v10 de Paperless 3.2.1: la subida devuelve 200 con un UUID de tarea; los 201/204 proceden de crear y eliminar etiquetas. El contrato OCR continúa devolviendo 202 y no se inventa un DELETE de jobs.
+- El requisito general de esquemas JSON se adapta al 500 inesperado del legado: Django devuelve HTML genérico con DEBUG deshabilitado. Se valida esa representación y la ausencia de información sensible, sin modificar el contrato de producción para obtener un JSON artificial.
+- El plugin permanece instalado y deshabilitado solo en la suite para aislar SPA/API del pipeline OCR. Se comprueba el encolado real, no la ejecución Celery/OCR. La autenticación nativa de Paperless no acredita Keycloak.
+- El nuevo job HTTP es bloqueante en el stage test y usa la candidata por digest. Los reportes, límites, inventario de endpoints y comando reproducible están documentados en `README.md`.

@@ -33,7 +33,7 @@ El flujo de `.gitlab-ci.yml` es build -> test -> deploy. Aquí deploy significa 
 | Stage | Jobs | Resultado |
 | --- | --- | --- |
 | build | build_image | Construye para linux/amd64 y sube una candidata al repositorio auxiliar ci del Registry. |
-| test | unit_tests, smoke_image | Ejecuta pytest con reporte JUnit y comprueba el plugin instalado en la imagen candidata, sin ACL ni base de datos. |
+| test | unit_tests, smoke_image, http_integration | Ejecuta pytest, comprueba el plugin instalado y verifica contratos HTTP reales con PostgreSQL y Valkey efímeros. |
 | deploy | publish_image | Publica el mismo digest verificado con el SHA completo del commit y guarda sus referencias en publication.env. No reconstruye la imagen. |
 
 La candidata se identifica por pipeline y job. No es una imagen validada para consumo; se utiliza para compartir las capas entre jobs sin transferir varios GB como artifacts. Si falla un test, no se ejecuta la publicación de tags de consumo. Los artifacts pequeños de referencias y reportes caducan en una semana; esto no elimina imágenes del Registry.
@@ -133,3 +133,76 @@ El paquete se instala con pip install . (o -e para desarrollo); el entry point p
 2. El worker de Celery descubre el plugin (score 20) y parse() llama a la ACL.
 3. La ACL orquesta el trabajo contra la API OCR (RabbitMQ + PostgreSQL + MinIO + Scribe.js) en el repositorio ocr-service.
 4. El texto y el PDF buscable vuelven por la misma llamada síncrona; el Worker OCR además publica el evento OcrCompleted para el futuro Microservicio de Búsqueda.
+
+## Pruebas de integración HTTP — Laboratorio E.7, ocr-service#51
+
+La suite de `integration_tests/` inicia la aplicación Django real de la imagen 3.2.1 mediante LiveServerTestCase y realiza peticiones HTTP por sockets contra sus rutas, middleware, permisos, serializers y modelos originales. No registra controladores sustitutos ni usa el cliente HTTP interno de Django.
+
+Requisitos del host: Python 3.11 o superior, Git y Docker CLI con acceso al daemon. No requiere instalar Django, pytest ni jsonschema en el host: usa las dependencias incluidas en la imagen fijada por el Dockerfile. La primera ejecución necesita acceso para descargar las imágenes base y de dependencias.
+
+Desde la raíz de este repositorio:
+
+```bash
+python3 ci/http_integration.py --seed 51
+```
+
+El comando construye la imagen desde el checkout actual. Para reutilizar una imagen ya construida y verificar otro orden de ejecución:
+
+```bash
+python3 ci/http_integration.py --image capstone/paperless-ngx-acl:ci-local --seed 2026
+```
+
+La opción de reutilización comprueba la versión 3.2.1, pero no certifica que una etiqueta local corresponda al checkout. Para evidencia de entrega, usar la construcción predeterminada o el digest de la candidata de CI. Los reportes registran el ID inmutable de la imagen, el commit, los cambios locales y los hashes del código de pruebas.
+
+### Aislamiento y límites
+
+- Cada ejecución crea una red Docker interna y contenedores propios de PostgreSQL 16, Valkey 9 y Paperless, sin puertos publicados, bind mounts, red compartida del capstone ni lectura de archivos dotenv.
+- Los datos y los archivos sintéticos viven en almacenamiento efímero. Django aplica las migraciones reales desde cero en una base de pruebas y aísla las fixtures entre casos.
+- Las credenciales son aleatorias y exclusivas de la ejecución. Se prueba la autenticación Token real de Paperless y la denegación por permisos; no se afirma validar Keycloak/JWKS.
+- La limpieza retira únicamente los IDs de contenedores y red creados por esa ejecución. No usa prune, no borra imágenes y no toca los volúmenes del Compose habitual.
+- El plugin está instalado, pero su score está deshabilitado solo en el contenedor de pruebas. La subida comprueba el envío de una tarea real a Valkey y su identificador; no inicia Celery ni afirma haber terminado OCR. Los documentos usados para lectura y edición se crean como fixtures mediante el ORM.
+- No ejecuta la SPA en un navegador ni certifica el recorrido ACL/OCR de las historias #52 y #47. Comprueba los contratos HTTP utilizados por la interfaz existente.
+
+### Inventario y matriz de contratos
+
+API v10 mediante la cabecera Accept. Salvo indicación contraria, las precondiciones son un usuario administrador autenticado, una etiqueta sintética y dependencias efímeras disponibles. Los IDs de documentos y etiquetas son enteros positivos, no UUID; el identificador de tarea de subida sí es UUID.
+
+| Caso | Método y ruta | Precondición particular | Entrada | HTTP | Esquema o comprobación |
+| --- | --- | --- | --- | --- | --- |
+| HTTP-01 | GET /api/tags/ | Etiqueta existente | Sin cuerpo | 200 | tags, paginación y elementos |
+| HTTP-02 | POST /api/tags/ | Nombre nuevo | Nombre, color hexadecimal y propietario | 201 | created_tag y persistencia exacta |
+| HTTP-03 | DELETE /api/tags/{id}/ | Etiqueta creada por la suite | ID existente | 204 | Cuerpo vacío, ausencia en DB y GET posterior 404 |
+| HTTP-04 | POST /api/tags/ | Usuario autenticado | Nombre vacío | 400 | validation_error y ausencia de inserción |
+| HTTP-05 | GET /api/tags/ | Sin credenciales | Sin cuerpo | 401 | detail_error |
+| HTTP-06 | GET /api/tags/ | Token no válido | Sin cuerpo | 401 | detail_error |
+| HTTP-07 | GET /api/tags/{id}/ | ID inexistente | ID fuera de las fixtures | 404 | detail_error |
+| HTTP-08 | GET /api/tags/ | Fallo inducido en consulta SQL de etiquetas | Sin cuerpo | 500 | HTML genérico, sin filtraciones; recuperación posterior 200 |
+| HTTP-09 | GET /api/documents/ | Documento sintético existente | Sin cuerpo | 200 | documents, paginación y elementos |
+| HTTP-10 | GET /api/documents/{id}/ | Documento sintético existente | ID existente | 200 | document y fecha conocida |
+| HTTP-11 | PATCH /api/documents/{id}/ | Documento y etiqueta existentes | Título y lista de etiquetas | 200 | document y persistencia exacta |
+| HTTP-12 | GET /api/documents/{id}/ | ID inexistente | ID fuera de las fixtures | 404 | detail_error |
+| HTTP-13 | POST /api/documents/post_document/ | Broker disponible | Multipart sin documento | 400 | validation_error, sin tarea encolada |
+| HTTP-14 | POST /api/documents/post_document/ | Broker real sin consumidor | PDF sintético multipart | 200 | task_id; mensaje real e ID coincidente en Valkey |
+| HTTP-15 | GET /api/tasks/ | Tarea pendiente creada como fixture | Sin cuerpo | 200 | tasks, UUID, estado y fechas |
+| HTTP-16 | POST /api/tags/ | Usuario autenticado sin permisos | Nombre nuevo | 403 | detail_error |
+
+Los esquemas de `integration_tests/schemas.py` usan JSON Schema Draft 2020-12, campos obligatorios, tipos, rangos, enum de estados y formatos de fechas/UUID. Las fechas con hora se validan explícitamente para no depender de extras opcionales de jsonschema. Se permiten campos adicionales en respuestas exitosas para no rechazar ampliaciones compatibles; los errores detail tienen un contrato cerrado. Cinco pruebas negativas comprueban que los esquemas rechazan campos ausentes, tipos incorrectos, fechas inválidas, UUID ficticios y errores vacíos.
+
+El 500 se obtiene interceptando una operación SELECT del adaptador de base de datos, no reemplazando la vista ni añadiendo una ruta de fallo. Se comprueban el manejo de errores original de Django y la recuperación al retirar el fallo. Paperless devuelve text/html para ese error inesperado: el esquema server_error valida la representación como cadena y se comprueban el tipo de contenido y la ausencia de trazas, secretos y contenido documental. No se cambia el backend para fabricar un envelope JSON. Esta excepción de formato queda registrada frente al requisito general de JSON del laboratorio.
+
+### Evidencias y CI
+
+Cada ejecución genera un directorio nuevo bajo `.artifacts/http-51/`:
+
+| Archivo | Contenido |
+| --- | --- |
+| `environment.json` | Versión, imagen, commit, estado del checkout, hashes y seed |
+| `results.json` | Resultado por test, peticiones, estados y validación de contratos |
+| `matrix.md` | Matriz ejecutada con IDs de casos enlazables al inventario anterior |
+| `junit.xml` | Resultado para CI y herramientas de informes |
+| `console.log` | Salida completa de migraciones y pruebas; el traceback del fallo inducido es esperado en el servidor, nunca en la respuesta |
+| `build.log` | Construcción de la imagen, cuando corresponde |
+
+El comando falla ante errores, tests omitidos, ausencia de casos esperados o falta de cualquiera de los siete códigos requeridos. No existe una opción de éxito sin pruebas. La matriz solo marca PASS cuando la respuesta está validada y el test completo termina correctamente.
+
+El job http_integration de `.gitlab-ci.yml` prueba el mismo digest candidato que smoke_image y bloquea la publicación si falla. Conserva los informes durante una semana. Para el PDF, descargar y preservar esos artifacts junto con el enlace al pipeline y commit antes de su vencimiento; los reportes locales están ignorados por Git y no se publican automáticamente.
