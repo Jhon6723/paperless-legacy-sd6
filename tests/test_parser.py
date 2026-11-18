@@ -19,6 +19,11 @@ def _clean_env(monkeypatch):
         "PAPERLESS_ACL_TOKEN",
         "PAPERLESS_ACL_TIMEOUT",
         "PAPERLESS_ACL_SCORE",
+        "PAPERLESS_ACL_OAUTH_TOKEN_URL",
+        "PAPERLESS_ACL_OAUTH_CLIENT_ID",
+        "PAPERLESS_ACL_OAUTH_CLIENT_SECRET",
+        "PAPERLESS_ACL_OAUTH_SCOPE",
+        "PAPERLESS_ACL_OAUTH_REFRESH_MARGIN_S",
     ):
         monkeypatch.delenv(key, raising=False)
 
