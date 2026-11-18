@@ -6,9 +6,13 @@ can be switched on, tuned, or switched off (rollback) without code changes:
 - PAPERLESS_ACL_URL: base URL of the ACL service, e.g. http://acl:3010.
   Unset -> the plugin declines every file (score() returns None) and the
   built-in Tesseract parser takes over. This is the Strangler rollback knob.
-- PAPERLESS_ACL_TOKEN: bearer token expected by the ACL. Until Keycloak is
-  wired in (oauth2 client credentials, scope "acl"), this carries the
-  static bearer token shared with the ACL service.
+- PAPERLESS_ACL_TOKEN: static bearer token expected by the ACL. Local/dev
+  fallback only: when the OAuth2 variables below are set, the plugin gets
+  real JWTs from Keycloak instead (ADR-0012).
+- PAPERLESS_ACL_OAUTH_TOKEN_URL / _CLIENT_ID / _CLIENT_SECRET / _SCOPE:
+  OAuth2 Client Credentials against Keycloak. The token carries scope "acl"
+  for POST /acl/v1/parse, is cached in memory per worker process and is
+  renewed PAPERLESS_ACL_OAUTH_REFRESH_MARGIN_S seconds before expiry.
 - PAPERLESS_ACL_TIMEOUT: seconds to wait for the synchronous parse response.
   The ACL itself polls the OCR service with its own bounded timeout; this
   value should be larger than ACL_TIMEOUT_MS.
@@ -29,10 +33,19 @@ class AclConfig:
     token: str | None
     timeout_s: float
     score: int | None
+    oauth_token_url: str | None
+    oauth_client_id: str | None
+    oauth_client_secret: str | None
+    oauth_scope: str
+    oauth_refresh_margin_s: float
 
     @property
     def enabled(self) -> bool:
         return self.url is not None and self.score is not None and self.score > 0
+
+    @property
+    def oauth_configured(self) -> bool:
+        return self.oauth_token_url is not None
 
     @classmethod
     def from_env(cls) -> "AclConfig":
@@ -47,4 +60,16 @@ class AclConfig:
             token=os.environ.get("PAPERLESS_ACL_TOKEN") or None,
             timeout_s=float(os.environ.get("PAPERLESS_ACL_TIMEOUT", "60")),
             score=score,
+            oauth_token_url=(
+                os.environ.get("PAPERLESS_ACL_OAUTH_TOKEN_URL") or ""
+            ).rstrip("/")
+            or None,
+            oauth_client_id=os.environ.get("PAPERLESS_ACL_OAUTH_CLIENT_ID")
+            or None,
+            oauth_client_secret=os.environ.get("PAPERLESS_ACL_OAUTH_CLIENT_SECRET")
+            or None,
+            oauth_scope=os.environ.get("PAPERLESS_ACL_OAUTH_SCOPE", "acl"),
+            oauth_refresh_margin_s=float(
+                os.environ.get("PAPERLESS_ACL_OAUTH_REFRESH_MARGIN_S", "15")
+            ),
         )

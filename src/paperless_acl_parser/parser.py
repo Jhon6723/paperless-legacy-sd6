@@ -38,6 +38,8 @@ from typing import TYPE_CHECKING
 from typing import Self
 
 from paperless_acl_parser.config import AclConfig
+from paperless_acl_parser.token_provider import TokenProviderError
+from paperless_acl_parser.token_provider import resolve_token
 
 if TYPE_CHECKING:
     import datetime
@@ -243,6 +245,10 @@ class AclOcrParser:
 
     def _post_parse(self, config: AclConfig, payload: dict) -> dict:
         body = json.dumps(payload).encode("utf-8")
+        try:
+            token = resolve_token(config)
+        except TokenProviderError as e:
+            raise ParseError(f"[ENGINE_UNAVAILABLE] {e}") from e
         request = urllib.request.Request(
             f"{config.url}/acl/v1/parse",
             data=body,
@@ -250,11 +256,7 @@ class AclOcrParser:
             headers={
                 "content-type": "application/json",
                 "x-correlation-id": self._correlation_id or "",
-                **(
-                    {"authorization": f"Bearer {config.token}"}
-                    if config.token
-                    else {}
-                ),
+                **({"authorization": f"Bearer {token}"} if token else {}),
             },
         )
         try:
