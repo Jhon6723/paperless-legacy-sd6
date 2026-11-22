@@ -2,6 +2,8 @@
 
 import io
 import json
+import sys
+import types
 import urllib.error
 import urllib.request
 import uuid
@@ -205,3 +207,185 @@ def test_parse_maps_timeout_to_ocr_timeout(
     with AclOcrParser() as parser:
         with pytest.raises(ParseError, match=r"\[OCR_TIMEOUT\]"):
             parser.parse(document, "application/pdf")
+
+
+# ---------------------------------------------------------------------
+# ADR-0015 upload metadata block
+# ---------------------------------------------------------------------
+
+
+def _capture_payload(enabled_env, document, monkeypatch) -> dict:
+    """Run parse() against a stub ACL and return the posted payload."""
+    captured = {}
+
+    def fake_urlopen(request, timeout):
+        captured["request"] = request
+        return _FakeResponse(
+            {
+                "job_id": "job-1",
+                "text": "ok",
+                "page_count": 1,
+                "archive_base64": None,
+                "warnings": [],
+            }
+        )
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    with AclOcrParser() as parser:
+        parser.parse(document, "application/pdf")
+    return json.loads(captured["request"].data.decode("utf-8"))
+
+
+def _fake_task(monkeypatch, overrides):
+    """Inject a fake celery module exposing current_task.request.kwargs."""
+    task = types.SimpleNamespace(
+        request=types.SimpleNamespace(kwargs={"overrides": overrides}),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "celery",
+        types.SimpleNamespace(current_task=task),
+    )
+
+
+def _fake_models(monkeypatch, names: dict[tuple, str]):
+    """Inject fake documents.models resolving pks to display names."""
+
+    class _QS(list):
+        def values_list(self, *args, **kwargs):
+            return self
+
+        def first(self):
+            return self[0] if self else None
+
+    class _Manager:
+        def __init__(self, prefix: str):
+            self._prefix = prefix
+
+        def filter(self, pk=None, pk__in=None):
+            if pk__in is not None:
+                return _QS(
+                    names[(self._prefix, i)]
+                    for i in pk__in
+                    if (self._prefix, i) in names
+                )
+            return _QS(
+                names[(self._prefix, pk)]
+                for _ in [0]
+                if (self._prefix, pk) in names
+            )
+
+    class _Model:
+        def __init__(self, prefix: str):
+            self.objects = _Manager(prefix)
+
+    monkeypatch.setitem(
+        sys.modules,
+        "documents",
+        types.SimpleNamespace(models=None),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "documents.models",
+        types.SimpleNamespace(
+            Correspondent=_Model("correspondent"),
+            DocumentType=_Model("document_type"),
+            Tag=_Model("tag"),
+        ),
+    )
+
+
+def test_metadata_block_from_task_overrides(enabled_env, document, monkeypatch):
+    _fake_models(
+        monkeypatch,
+        {("correspondent", 4): "Acme Ltda.", ("document_type", 2): "Factura"},
+    )
+    _fake_task(
+        monkeypatch,
+        types.SimpleNamespace(
+            title="Factura FE-2026",
+            correspondent_id=4,
+            document_type_id=2,
+            tag_ids=None,
+            owner_id=7,
+            view_users=[7, 12],
+            view_groups=[3],
+        ),
+    )
+
+    payload = _capture_payload(enabled_env, document, monkeypatch)
+
+    assert payload["metadata"] == {
+        "title": "Factura FE-2026",
+        "correspondent": "Acme Ltda.",
+        "document_type": "Factura",
+        "permissions": {
+            "owner_user_id": 7,
+            "viewer_user_ids": [7, 12],
+            "viewer_group_ids": [3],
+        },
+    }
+
+
+def test_metadata_omitted_without_task_context(
+    enabled_env,
+    document,
+    monkeypatch,
+):
+    # No celery module and no task: the payload must not carry metadata.
+    monkeypatch.delitem(sys.modules, "celery", raising=False)
+    monkeypatch.setitem(
+        sys.modules,
+        "celery",
+        types.SimpleNamespace(current_task=None),
+    )
+    payload = _capture_payload(enabled_env, document, monkeypatch)
+    assert "metadata" not in payload
+
+
+def test_metadata_supports_dict_shaped_overrides(
+    enabled_env,
+    document,
+    monkeypatch,
+):
+    _fake_task(
+        monkeypatch,
+        {"title": "Dict title", "owner_id": 3, "view_users": None},
+    )
+    payload = _capture_payload(enabled_env, document, monkeypatch)
+    assert payload["metadata"] == {
+        "title": "Dict title",
+        "permissions": {"owner_user_id": 3},
+    }
+
+
+def test_metadata_resolves_tag_names(enabled_env, document, monkeypatch):
+    _fake_models(
+        monkeypatch,
+        {("tag", 1): "urgente", ("tag", 2): "2026"},
+    )
+    _fake_task(
+        monkeypatch,
+        types.SimpleNamespace(
+            title=None,
+            correspondent_id=None,
+            document_type_id=None,
+            tag_ids=[1, 2, 99],
+            owner_id=None,
+            view_users=None,
+            view_groups=None,
+        ),
+    )
+    payload = _capture_payload(enabled_env, document, monkeypatch)
+    assert payload["metadata"] == {"tags": ["urgente", "2026"]}
+
+
+def test_metadata_survives_broken_overrides(enabled_env, document, monkeypatch):
+    # A hostile overrides object must never abort the parse.
+    class _Explodes:
+        def __getattr__(self, item):
+            raise RuntimeError("boom")
+
+    _fake_task(monkeypatch, _Explodes())
+    payload = _capture_payload(enabled_env, document, monkeypatch)
+    assert "metadata" not in payload

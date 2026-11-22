@@ -85,6 +85,80 @@ _PLACEHOLDER_WEBP = base64.b64decode(
 )
 
 
+def _overrides_value(overrides: object, key: str):
+    """Read a DocumentMetadataOverrides field from an object or a dict."""
+    if isinstance(overrides, dict):
+        return overrides.get(key)
+    return getattr(overrides, key, None)
+
+
+def _model_name(model: object, pk) -> str | None:
+    """Resolve a legacy FK to its display name; None on any failure."""
+    if pk is None:
+        return None
+    try:
+        return (
+            model.objects.filter(pk=pk)  # type: ignore[attr-defined]
+            .values_list("name", flat=True)
+            .first()
+            or None
+        )
+    except Exception:
+        return None
+
+
+def _resolve_names(
+    correspondent_id,
+    document_type_id,
+    tag_ids,
+) -> dict:
+    """Map legacy FK ids to display names; omit what cannot be resolved.
+
+    Correspondent, DocumentType and Tag records exist before the consume
+    task runs, so these lookups are safe inside parse() — unlike the
+    Document itself, which is only created afterwards.
+    """
+    names: dict = {}
+    try:
+        from documents.models import Correspondent
+        from documents.models import DocumentType
+        from documents.models import Tag
+    except Exception:
+        return names
+    correspondent = _model_name(Correspondent, correspondent_id)
+    if correspondent:
+        names["correspondent"] = correspondent
+    document_type = _model_name(DocumentType, document_type_id)
+    if document_type:
+        names["document_type"] = document_type
+    if tag_ids:
+        try:
+            tags = list(
+                Tag.objects.filter(pk__in=tag_ids)  # type: ignore[attr-defined]
+                .values_list("name", flat=True),
+            )
+            if tags:
+                names["tags"] = tags
+        except Exception:
+            pass
+    return names
+
+
+def _overrides_permissions(overrides: object) -> dict:
+    """Build the permissions block from the upload overrides."""
+    permissions: dict = {}
+    owner = _overrides_value(overrides, "owner_id")
+    if owner is not None:
+        permissions["owner_user_id"] = owner
+    viewers = _overrides_value(overrides, "view_users")
+    if viewers:
+        permissions["viewer_user_ids"] = list(viewers)
+    groups = _overrides_value(overrides, "view_groups")
+    if groups:
+        permissions["viewer_group_ids"] = list(groups)
+    return permissions
+
+
 def _scratch_dir() -> Path:
     """Paperless SCRATCH_DIR when running inside the app, else system temp."""
     try:
@@ -101,7 +175,7 @@ class AclOcrParser:
     """Parse documents by delegating to the OCR anti-corruption layer."""
 
     name: str = "ACL OCR Parser"
-    version: str = "0.2.0"
+    version: str = "0.3.0"
     author: str = "Capstone team - group-01"
     url: str = (
         "https://gitlab.com/jala-university1/cohort-3/"
@@ -208,6 +282,9 @@ class AclOcrParser:
                 **self._legacy_ocr_options(),
             },
         }
+        metadata = self._upload_metadata()
+        if metadata:
+            payload["metadata"] = metadata
         response = self._post_parse(config, payload)
 
         self._job_id = response.get("job_id")
@@ -221,6 +298,67 @@ class AclOcrParser:
 
         for warning in response.get("warnings") or []:
             logger.warning("ACL warning for %s: %s", document_path, warning)
+
+    # ------------------------------------------------------------------
+    # ADR-0015 upload metadata
+    # ------------------------------------------------------------------
+
+    def _upload_metadata(self) -> dict:
+        """Build the opaque metadata block from the consume task overrides.
+
+        Paperless creates the Document ORM record *after* parse() runs, so
+        the only in-band source at this point is DocumentMetadataOverrides:
+        the upload enqueues it as a kwarg of the bound Celery task
+        consume_file. Metadata assigned later (matching, workflows, manual
+        edits) arrives through the post-parse path tracked in
+        paperless-legacy#4.
+
+        Every lookup is best effort: a missing task context or a failed ORM
+        query must never abort the parse.
+        """
+        overrides = self._task_overrides()
+        if overrides is None:
+            return {}
+        try:
+            metadata: dict = {}
+            title = _overrides_value(overrides, "title")
+            if title:
+                metadata["title"] = title
+            metadata.update(
+                _resolve_names(
+                    _overrides_value(overrides, "correspondent_id"),
+                    _overrides_value(overrides, "document_type_id"),
+                    _overrides_value(overrides, "tag_ids"),
+                ),
+            )
+            permissions = _overrides_permissions(overrides)
+            if permissions:
+                metadata["permissions"] = permissions
+            return metadata
+        except Exception:
+            logger.warning(
+                "Could not build the upload metadata block; continuing "
+                "without it",
+                exc_info=True,
+            )
+            return {}
+
+    @staticmethod
+    def _task_overrides() -> object | None:
+        """Return DocumentMetadataOverrides from the running consume task.
+
+        consume_file is a bound Celery task; its request kwargs carry the
+        overrides captured at upload time. Returns None outside a task
+        context or when the overrides cannot be located.
+        """
+        try:
+            from celery import current_task
+
+            request = getattr(current_task, "request", None)
+            kwargs = getattr(request, "kwargs", None) or {}
+            return kwargs.get("overrides")
+        except Exception:
+            return None
 
     def _legacy_ocr_options(self) -> dict:
         """Best-effort mapping of Django OCR settings to the options DTO."""
