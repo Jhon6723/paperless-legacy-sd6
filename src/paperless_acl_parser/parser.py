@@ -26,6 +26,7 @@ running monolith.
 from __future__ import annotations
 
 import base64
+import http.client
 import json
 import logging
 import shutil
@@ -55,6 +56,24 @@ try:
 except ImportError:  # standalone harness (no Paperless on sys.path)
     class ParseError(Exception):  # type: ignore[no-redef]
         """Fallback matching the signature of documents.parsers.ParseError."""
+
+
+class AclUnavailableError(ParseError):
+    """Infrastructure failure eligible for the native-parser fallback.
+
+    Raised when the ACL or one of its dependencies is unreachable or
+    misbehaving (connection/DNS errors, timeouts, HTTP 5xx, malformed 200
+    responses, token endpoint failures). Subclasses ParseError so existing
+    callers and error handling keep their current behaviour.
+    """
+
+    def __init__(self, code: str, message: str) -> None:
+        self.code = code
+        self._message = message
+        super().__init__(f"[{code}] {message}")
+
+    def __reduce__(self):
+        return (self.__class__, (self.code, self._message))
 
 
 _SUPPORTED_MIME_TYPES: dict[str, str] = {
@@ -386,7 +405,7 @@ class AclOcrParser:
         try:
             token = resolve_token(config)
         except TokenProviderError as e:
-            raise ParseError(f"[ENGINE_UNAVAILABLE] {e}") from e
+            raise AclUnavailableError("ENGINE_UNAVAILABLE", str(e)) from e
         request = urllib.request.Request(
             f"{config.url}/acl/v1/parse",
             data=body,
@@ -405,16 +424,35 @@ class AclOcrParser:
                 return json.loads(response.read())
         except urllib.error.HTTPError as e:
             code, message = self._read_error(e)
+            if e.code >= 500:
+                raise AclUnavailableError(code, message) from e
             raise ParseError(f"[{code}] {message}") from e
         except urllib.error.URLError as e:
-            raise ParseError(
-                f"[ENGINE_UNAVAILABLE] ACL unreachable at {config.url}: "
-                f"{e.reason}",
+            if isinstance(e.reason, ValueError) or str(e.reason).startswith(
+                "unknown url type",
+            ):
+                raise ParseError(
+                    f"[ENGINE_UNAVAILABLE] Invalid PAPERLESS_ACL_URL "
+                    f"{config.url!r}: {e.reason}",
+                ) from e
+            raise AclUnavailableError(
+                "ENGINE_UNAVAILABLE",
+                f"ACL unreachable at {config.url}: {e.reason}",
             ) from e
         except (TimeoutError, ConnectionError) as e:
-            raise ParseError(
-                f"[OCR_TIMEOUT] ACL did not respond within "
-                f"{config.timeout_s}s",
+            raise AclUnavailableError(
+                "OCR_TIMEOUT",
+                f"ACL did not respond within {config.timeout_s}s",
+            ) from e
+        except http.client.HTTPException as e:
+            raise AclUnavailableError(
+                "ENGINE_UNAVAILABLE",
+                f"Malformed HTTP response from ACL ({type(e).__name__})",
+            ) from e
+        except (json.JSONDecodeError, UnicodeDecodeError) as e:
+            raise AclUnavailableError(
+                "INTERNAL",
+                f"ACL returned a non-JSON response: {e}",
             ) from e
 
     @staticmethod
