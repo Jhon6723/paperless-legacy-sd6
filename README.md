@@ -108,6 +108,16 @@ docker compose up -d --no-build --force-recreate webserver
 
 La validación operacional de este rollback y de la ingesta desde la SPA queda fuera del alcance de la issue #2; sus condiciones de cierre son un pipeline verde y la imagen publicada.
 
+## Fallback al parser nativo
+
+Si la ACL no está disponible, el plugin puede delegar el documento al parser nativo de Paperless-ngx (RasterisedDocumentParser) para que la ingesta no se detenga. El fallback está habilitado por defecto y se controla con PAPERLESS_ACL_FALLBACK; el valor false (o 0, off, no, none) restaura el comportamiento fail-fast.
+
+Se activa ante fallos de infraestructura: errores de conexión o DNS, timeout, respuestas HTTP 5xx, una respuesta 200 cuyo cuerpo no es JSON válido y fallos del token provider. No se activa con errores de negocio 4xx como ENCRYPTED_PDF o UNSUPPORTED_MEDIA_TYPE, con una URL mal formada en PAPERLESS_ACL_URL ni cuando la ACL no está configurada; en esos casos se mantiene el ParseError actual.
+
+Cada documento procesado por el camino legado deja un marcador en el directorio de scratch del contenedor, en la ruta `<scratch>/acl-legacy-markers/<md5>.json`. El nombre es el MD5 del archivo original (equivalente a Document.checksum) y el JSON contiene correlation_id, filename, error_code, reason, timestamp en UTC, parser y, cuando existe contexto de subida, upload_metadata con título, nombres y permisos. El marcador lo debe borrar quien lo consuma; el plugin solo elimina marcadores obsoletos cuando una ACL sana vuelve a procesar el mismo documento.
+
+Para seguir un documento en los logs, usar el correlation_id que aparece tanto en la cabecera X-Correlation-Id enviada a la ACL como en el warning de degradación y en el log de finalización del fallback. Con la ACL caída por timeout, la ingesta espera hasta PAPERLESS_ACL_TIMEOUT antes de que arranque el OCR nativo; si la ACL está apagada por completo, el fallo de conexión es inmediato.
+
 ## Variables de entorno del plugin
 
 | Variable | Descripción | Defecto |

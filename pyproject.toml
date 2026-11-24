@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "paperless-acl-parser"
-version = "0.3.0"
+version = "0.4.0"
 description = "Thin Paperless-ngx parser plugin that forwards parsing to the OCR anti-corruption layer"
 requires-python = ">=3.11"
 dependencies = []
