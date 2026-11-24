@@ -30,6 +30,7 @@ import datetime
 import http.client
 import json
 import logging
+import os
 import shutil
 import tempfile
 import time
@@ -392,6 +393,13 @@ class AclOcrParser:
                     self._correlation_id,
                     exc_info=True,
                 )
+            if os.environ.get("PAPERLESS_OCR_EVENT_OUTBOX_DIR"):
+                try:
+                    from paperless_acl_parser.signals import register
+
+                    register()
+                except Exception:
+                    logger.exception("Could not register legacy OCR event receiver")
             logger.info(
                 "Native parser fallback completed (correlation_id=%s)",
                 self._correlation_id,

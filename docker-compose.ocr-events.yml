@@ -1,0 +1,22 @@
+# Merge from ocr-service with its docker-compose.yml as the first file.
+services:
+  paperless-webserver:
+    environment:
+      PAPERLESS_OCR_EVENT_OUTBOX_DIR: /usr/src/paperless/data/ocr-event-outbox
+
+  paperless-ocr-events:
+    image: ${PAPERLESS_IMAGE:-capstone/paperless-ngx-acl:local}
+    entrypoint: ["python3", "-m", "paperless_acl_parser.events"]
+    command: []
+    user: "${USERMAP_UID:-1000}:${USERMAP_GID:-1000}"
+    restart: unless-stopped
+    depends_on:
+      paperless-webserver:
+        condition: service_healthy
+    environment:
+      PAPERLESS_AMQP_URL: ${PAPERLESS_AMQP_URL:-}
+      PAPERLESS_OCR_EVENT_OUTBOX_DIR: /usr/src/paperless/data/ocr-event-outbox
+    volumes:
+      - paperless_data:/usr/src/paperless/data
+    networks:
+      - capstone

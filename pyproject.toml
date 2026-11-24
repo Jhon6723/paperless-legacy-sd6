@@ -7,7 +7,7 @@ name = "paperless-acl-parser"
 version = "0.4.0"
 description = "Thin Paperless-ngx parser plugin that forwards parsing to the OCR anti-corruption layer"
 requires-python = ">=3.11"
-dependencies = []
+dependencies = ["pika>=1.3.2,<2"]
 
 [project.optional-dependencies]
 test = ["pytest>=8.0"]
