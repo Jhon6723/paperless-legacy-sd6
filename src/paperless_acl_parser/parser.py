@@ -38,6 +38,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 from typing import Self
 
+from paperless_acl_parser import native_fallback
 from paperless_acl_parser.config import AclConfig
 from paperless_acl_parser.token_provider import TokenProviderError
 from paperless_acl_parser.token_provider import resolve_token
@@ -253,6 +254,9 @@ class AclOcrParser:
         self._page_count: int | None = None
         self._job_id: str | None = None
         self._correlation_id: str | None = None
+        self._context: object | None = None
+        self._date: datetime.datetime | None = None
+        self._metadata: list | None = None
 
     def __enter__(self) -> Self:
         return self
@@ -271,7 +275,7 @@ class AclOcrParser:
     # ------------------------------------------------------------------
 
     def configure(self, context: ParserContext) -> None:
-        pass
+        self._context = context
 
     def parse(
         self,
@@ -304,7 +308,36 @@ class AclOcrParser:
         metadata = self._upload_metadata()
         if metadata:
             payload["metadata"] = metadata
-        response = self._post_parse(config, payload)
+        try:
+            response = self._post_parse(config, payload)
+        except AclUnavailableError as acl_error:
+            if not config.fallback_enabled:
+                raise
+            try:
+                native_class = native_fallback.load_native_parser_class()
+            except ImportError:
+                raise acl_error
+            try:
+                native_result = native_fallback.run_native_parser(
+                    native_class,
+                    document_path,
+                    mime_type,
+                    produce_archive=produce_archive,
+                    logging_group=self._logging_group,
+                    context=self._context,
+                    dest_dir=self._tempdir,
+                )
+            except Exception as native_error:
+                raise ParseError(
+                    f"[ENGINE_UNAVAILABLE] ACL failed ({acl_error}) and the "
+                    f"native parser also failed ({native_error})",
+                ) from native_error
+            self._text = native_result.text
+            self._page_count = native_result.page_count
+            self._archive_path = native_result.archive_path
+            self._date = native_result.date
+            self._metadata = native_result.metadata
+            return
 
         self._job_id = response.get("job_id")
         self._text = response.get("text") or ""
@@ -474,7 +507,7 @@ class AclOcrParser:
         return self._text
 
     def get_date(self) -> datetime.datetime | None:
-        return None
+        return self._date
 
     def get_archive_path(self) -> Path | None:
         return self._archive_path
@@ -519,6 +552,8 @@ class AclOcrParser:
         document_path: Path,
         mime_type: str,
     ) -> list[MetadataEntry]:
+        if self._metadata is not None:
+            return self._metadata
         if mime_type != "application/pdf":
             return []
         try:
