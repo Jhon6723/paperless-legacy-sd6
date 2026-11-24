@@ -2,7 +2,7 @@
 
 Repositorio del subsistema legado del Capstone: la imagen Docker extendida de Paperless-ngx y el plugin parser delgado (AclOcrParser) que delega el reconocimiento OCR en la Capa Anticorrupción (ACL) del microservicio OCR.
 
-Este repositorio contiene únicamente código Python y la definición de la imagen del monolito. Los microservicios modernos (ACL, OCR API, OCR Worker, RabbitMQ, MinIO, Keycloak, Kong) viven en el repositorio ocr-service del mismo grupo (12FA Factor I: cada codebase desplegable tiene su propio stack tecnológico).
+Este repositorio contiene el plugin Python, la definición de la imagen del monolito y la configuración del publicador de eventos legados. Los microservicios modernos (ACL, OCR API, OCR Worker, RabbitMQ, MinIO, Keycloak, Kong) viven en el repositorio ocr-service del mismo grupo (12FA Factor I: cada codebase desplegable tiene su propio stack tecnológico).
 
 ## Estructura
 
@@ -12,6 +12,7 @@ paperless-legacy/
   .gitlab-ci.yml                # Build -> test -> publicación en GitLab Registry
   .dockerignore                 # Solo código y metadatos del paquete en el build
   docker-compose.yml            # Paperless-ngx + Valkey/Redis + PostgreSQL legado
+  docker-compose.ocr-events.yml  # Integración con OCR y publicador de eventos legados
   .env.example                  # Variables de entorno (copiar a .env)
   pyproject.toml                # Paquete Python (entry point paperless_ngx.parsers)
   src/paperless_acl_parser/     # Plugin: config.py + parser.py
@@ -24,7 +25,7 @@ paperless-legacy/
 
 ## Cómo funciona el plugin
 
-AclOcrParser implementa el contrato ParserProtocol de Paperless-ngx y se registra mediante el entry point paperless_ngx.parsers. No contiene lógica de OCR: traduce la llamada síncrona parse() en una petición HTTP POST /acl/v1/parse contra la ACL, propagando correlation_id (cabecera x-correlation-id y payload) y external_reference para trazabilidad, y devuelve texto, PDF buscable y número de páginas. Todos los códigos de error del contrato (UNSUPPORTED_MEDIA_TYPE, FILE_TOO_LARGE, ENCRYPTED_PDF, OCR_TIMEOUT, ENGINE_UNAVAILABLE, INTERNAL, INVALID_REQUEST) se traducen a ParseError para que el monolito nunca cree documentos vacíos.
+AclOcrParser implementa el contrato ParserProtocol de Paperless-ngx y se registra mediante el entry point paperless_ngx.parsers. No contiene lógica de OCR: traduce la llamada síncrona parse() en una petición HTTP POST /acl/v1/parse contra la ACL, propagando correlation_id (cabecera x-correlation-id y payload) y external_reference para trazabilidad, y devuelve texto, PDF buscable y número de páginas. Los errores de negocio se propagan como `ParseError`. Los fallos de infraestructura descritos en la sección de fallback pueden activar el parser nativo cuando `PAPERLESS_ACL_FALLBACK` está habilitado.
 
 ## Pipeline de la imagen
 
@@ -67,7 +68,6 @@ El proyecto es privado. Para descargar desde otra máquina o un futuro servicio 
 # GITLAB_REGISTRY_USER y GITLAB_REGISTRY_TOKEN se suministran de forma segura.
 printf '%s' "$GITLAB_REGISTRY_TOKEN" |
   docker login registry.gitlab.com --username "$GITLAB_REGISTRY_USER" --password-stdin
-
 # Copiar PUBLISHED_IMAGE_DIGEST desde publication.env del job publish_image.
 export PAPERLESS_IMAGE='registry.gitlab.com/jala-university1/cohort-3/es.cssd-365.ga.t2.26.m2/se/group-01/paperless-legacy@sha256:<digest>'
 docker compose pull webserver
@@ -114,9 +114,35 @@ Si la ACL no está disponible, el plugin puede delegar el documento al parser na
 
 Se activa ante fallos de infraestructura: errores de conexión o DNS, timeout, respuestas HTTP 5xx, una respuesta 200 cuyo cuerpo no es JSON válido y fallos del token provider. No se activa con errores de negocio 4xx como ENCRYPTED_PDF o UNSUPPORTED_MEDIA_TYPE, con una URL mal formada en PAPERLESS_ACL_URL ni cuando la ACL no está configurada; en esos casos se mantiene el ParseError actual.
 
-Cada documento procesado por el camino legado deja un marcador en el directorio de scratch del contenedor, en la ruta `<scratch>/acl-legacy-markers/<md5>.json`. El nombre es el MD5 del archivo original (equivalente a Document.checksum) y el JSON contiene correlation_id, filename, error_code, reason, timestamp en UTC, parser y, cuando existe contexto de subida, upload_metadata con título, nombres y permisos. El marcador lo debe borrar quien lo consuma; el plugin solo elimina marcadores obsoletos cuando una ACL sana vuelve a procesar el mismo documento.
+Cada documento procesado por el camino legado deja un marcador en el directorio de scratch del contenedor, en la ruta `<scratch>/acl-legacy-markers/<md5>.json`. El nombre es el MD5 del archivo original (equivalente a Document.checksum) y el JSON contiene correlation_id, filename, error_code, reason, timestamp en UTC, parser y, cuando existe contexto de subida, upload_metadata con título, nombres y permisos. El flujo de publicación legado consume el marcador al asociar el resultado del OCR nativo con el documento guardado; el plugin solo elimina marcadores obsoletos cuando una ACL sana vuelve a procesar el mismo documento.
 
 Para seguir un documento en los logs, usar el correlation_id que aparece tanto en la cabecera X-Correlation-Id enviada a la ACL como en el warning de degradación y en el log de finalización del fallback. Con la ACL caída por timeout, la ingesta espera hasta PAPERLESS_ACL_TIMEOUT antes de que arranque el OCR nativo; si la ACL está apagada por completo, el fallo de conexión es inmediato.
+
+## Publicación de `OcrCompleted` desde el flujo legado
+
+Cuando se guarda un documento procesado por el parser nativo tras un fallback, Paperless usa el marcador para asociar el resultado con el documento y encola `OcrCompleted` en la outbox. El servicio `paperless-ocr-events` publica los eventos pendientes en RabbitMQ. Si el broker está caído, el publicador reintenta y conserva el mismo `message_id`.
+
+En el flujo moderno, el worker completa el OCR y `ocr-relay` publica `OcrCompleted`. Search consume los eventos de ambos flujos.
+
+### Validación local del stack integrado
+
+Con `ocr-service` y `paperless-legacy` en carpetas hermanas y el stack integrado en ejecución, revisa los logs desde `ocr-service`:
+
+```powershell
+docker compose -f docker-compose.yml -f ../paperless-legacy/docker-compose.ocr-events.yml logs paperless-webserver paperless-ocr-events
+docker compose logs acl ocr-worker ocr-relay
+```
+
+Desde `search-service`, consulta el indexador:
+
+```powershell
+docker compose -f docker-compose.yml -f docker-compose.capstone.yml logs search-indexer
+```
+
+| Escenario | Resultado observado |
+| --- | --- |
+| Documento 3. Fallback con RabbitMQ detenido | Paperless guardó el documento y encoló `OcrCompleted`. Cuando volvió RabbitMQ, el publicador envió el mismo `message_id` y Search registró `indexed; acknowledged`. |
+| Documento 6. OCR remoto con ACL activa | El worker completó el OCR, ACL devolvió el resultado y `ocr-relay` publicó el evento que Search indexó en el primer intento. En la ventana de logs revisada no apareció `Queued legacy OcrCompleted` para ese documento. |
 
 ## Variables de entorno del plugin
 
@@ -143,7 +169,7 @@ El paquete se instala con pip install . (o -e para desarrollo); el entry point p
 1. Un documento se sube desde la SPA existente de Paperless-ngx (POST /api/documents/post_document/).
 2. El worker de Celery descubre el plugin (score 20) y parse() llama a la ACL.
 3. La ACL orquesta el trabajo contra la API OCR (RabbitMQ + PostgreSQL + MinIO + Scribe.js) en el repositorio ocr-service.
-4. El texto y el PDF buscable vuelven por la misma llamada síncrona; el Worker OCR además publica el evento OcrCompleted para el futuro Microservicio de Búsqueda.
+4. El texto y el PDF buscable vuelven por la misma llamada síncrona; el worker OCR completa el trabajo y `ocr-relay` publica `OcrCompleted` para el Microservicio de Búsqueda (Search).
 
 ## Pruebas de integración HTTP — Laboratorio E.7, ocr-service#51
 
