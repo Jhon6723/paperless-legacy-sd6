@@ -1,11 +1,18 @@
 """Check the installed plugin inside the real image, without external services."""
 
 import os
+import sys
+from pathlib import Path
 from importlib import import_module
 from importlib.metadata import entry_points
 
-import django
+# Preserve the container working directory in Python's import path.
+sys.path.insert(0, os.getcwd())
 
+# Configure Django before initializing it.
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "paperless.settings")
+
+import django
 
 django.setup()
 
@@ -17,6 +24,7 @@ parser_class = plugins[0].load()
 real_parse_error = import_module("documents.parsers").ParseError
 parser = import_module("paperless_acl_parser.parser")
 registry = import_module("paperless.parsers.registry").get_parser_registry()
+
 assert parser.ParseError is real_parse_error, "Plugin is using the standalone fallback"
 assert parser_class in registry.all_parsers(), "Paperless did not discover the plugin"
 
