@@ -115,6 +115,7 @@ La validación operacional de este rollback y de la ingesta desde la SPA queda f
 | PAPERLESS_ACL_URL | URL base de la ACL | (vacío, deshabilita el plugin) |
 | PAPERLESS_ACL_TOKEN | Bearer token hacia la ACL (será sustituido por client credentials de Keycloak) | (vacío) |
 | PAPERLESS_ACL_SCORE | Score del parser | 20 |
+| PAPERLESS_ACL_FALLBACK | Fallback al parser nativo de Paperless-ngx cuando la ACL/OCR falla; false restaura el comportamiento fail-fast actual | true |
 | PAPERLESS_ACL_TIMEOUT | Timeout de la llamada síncrona (segundos) | 60 |
 
 ## Pruebas del plugin
