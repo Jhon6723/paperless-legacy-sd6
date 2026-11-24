@@ -26,10 +26,13 @@ running monolith.
 from __future__ import annotations
 
 import base64
+import datetime
+import http.client
 import json
 import logging
 import shutil
 import tempfile
+import time
 import urllib.error
 import urllib.request
 import uuid
@@ -37,12 +40,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 from typing import Self
 
+from paperless_acl_parser import legacy_marker
+from paperless_acl_parser import native_fallback
 from paperless_acl_parser.config import AclConfig
 from paperless_acl_parser.token_provider import TokenProviderError
 from paperless_acl_parser.token_provider import resolve_token
 
 if TYPE_CHECKING:
-    import datetime
     from types import TracebackType
 
     from paperless.parsers import MetadataEntry
@@ -55,6 +59,24 @@ try:
 except ImportError:  # standalone harness (no Paperless on sys.path)
     class ParseError(Exception):  # type: ignore[no-redef]
         """Fallback matching the signature of documents.parsers.ParseError."""
+
+
+class AclUnavailableError(ParseError):
+    """Infrastructure failure eligible for the native-parser fallback.
+
+    Raised when the ACL or one of its dependencies is unreachable or
+    misbehaving (connection/DNS errors, timeouts, HTTP 5xx, malformed 200
+    responses, token endpoint failures). Subclasses ParseError so existing
+    callers and error handling keep their current behaviour.
+    """
+
+    def __init__(self, code: str, message: str) -> None:
+        self.code = code
+        self._message = message
+        super().__init__(f"[{code}] {message}")
+
+    def __reduce__(self):
+        return (self.__class__, (self.code, self._message))
 
 
 _SUPPORTED_MIME_TYPES: dict[str, str] = {
@@ -171,11 +193,16 @@ def _scratch_dir() -> Path:
         return Path(tempfile.gettempdir())
 
 
+def _marker_dir() -> Path:
+    """Stable marker directory, kept outside the per-parse tempdir."""
+    return _scratch_dir() / "acl-legacy-markers"
+
+
 class AclOcrParser:
     """Parse documents by delegating to the OCR anti-corruption layer."""
 
     name: str = "ACL OCR Parser"
-    version: str = "0.3.0"
+    version: str = "0.4.0"
     author: str = "Capstone team - group-01"
     url: str = (
         "https://gitlab.com/jala-university1/cohort-3/"
@@ -234,6 +261,12 @@ class AclOcrParser:
         self._page_count: int | None = None
         self._job_id: str | None = None
         self._correlation_id: str | None = None
+        self._context: object | None = None
+        self._date: datetime.datetime | None = None
+        self._metadata: list | None = None
+        self._upload_meta: dict = {}
+        self.processed_by_legacy_path: bool = False
+        self.degradation_reason: str | None = None
 
     def __enter__(self) -> Self:
         return self
@@ -252,7 +285,7 @@ class AclOcrParser:
     # ------------------------------------------------------------------
 
     def configure(self, context: ParserContext) -> None:
-        pass
+        self._context = context
 
     def parse(
         self,
@@ -283,9 +316,87 @@ class AclOcrParser:
             },
         }
         metadata = self._upload_metadata()
+        self._upload_meta = metadata
         if metadata:
             payload["metadata"] = metadata
-        response = self._post_parse(config, payload)
+        acl_started = time.monotonic()
+        try:
+            response = self._post_parse(config, payload)
+        except AclUnavailableError as acl_error:
+            acl_elapsed_s = time.monotonic() - acl_started
+            if not config.fallback_enabled:
+                raise
+            try:
+                native_class = native_fallback.load_native_parser_class()
+            except ImportError:
+                raise acl_error
+            logger.warning(
+                "ACL unavailable, falling back to the native parser "
+                "(correlation_id=%s, filename=%s, error_code=%s, "
+                "reason=%s, acl_elapsed_s=%.3f)",
+                self._correlation_id,
+                Path(document_path).name,
+                acl_error.code,
+                str(acl_error),
+                acl_elapsed_s,
+            )
+            try:
+                native_result = native_fallback.run_native_parser(
+                    native_class,
+                    document_path,
+                    mime_type,
+                    produce_archive=produce_archive,
+                    logging_group=self._logging_group,
+                    context=self._context,
+                    dest_dir=self._tempdir,
+                )
+            except Exception as native_error:
+                logger.error(
+                    "Native parser fallback failed (correlation_id=%s): %s",
+                    self._correlation_id,
+                    native_error,
+                )
+                raise ParseError(
+                    f"[ENGINE_UNAVAILABLE] ACL failed ({acl_error}) and the "
+                    f"native parser also failed ({native_error})",
+                ) from native_error
+            self._text = native_result.text
+            self._page_count = native_result.page_count
+            self._archive_path = native_result.archive_path
+            self._date = native_result.date
+            self._metadata = native_result.metadata
+            self.processed_by_legacy_path = True
+            self.degradation_reason = str(acl_error)
+            marker_data = {
+                "correlation_id": self._correlation_id,
+                "filename": Path(document_path).name,
+                "error_code": acl_error.code,
+                "reason": str(acl_error),
+                "timestamp": datetime.datetime.now(
+                    datetime.timezone.utc,
+                ).isoformat(),
+                "parser": "RasterisedDocumentParser",
+            }
+            if self._upload_meta:
+                marker_data["upload_metadata"] = self._upload_meta
+            try:
+                legacy_marker.write_marker(
+                    _marker_dir(),
+                    legacy_marker.file_md5(document_path),
+                    marker_data,
+                )
+            except Exception:
+                logger.warning(
+                    "Could not write the legacy-path marker "
+                    "(correlation_id=%s)",
+                    self._correlation_id,
+                    exc_info=True,
+                )
+            logger.info(
+                "Native parser fallback completed (correlation_id=%s)",
+                self._correlation_id,
+            )
+            return
 
         self._job_id = response.get("job_id")
         self._text = response.get("text") or ""
@@ -298,6 +409,11 @@ class AclOcrParser:
 
         for warning in response.get("warnings") or []:
             logger.warning("ACL warning for %s: %s", document_path, warning)
+
+        try:
+            legacy_marker.clear_marker_for_file(_marker_dir(), document_path)
+        except Exception:
+            pass
 
     # ------------------------------------------------------------------
     # ADR-0015 upload metadata
@@ -386,7 +502,7 @@ class AclOcrParser:
         try:
             token = resolve_token(config)
         except TokenProviderError as e:
-            raise ParseError(f"[ENGINE_UNAVAILABLE] {e}") from e
+            raise AclUnavailableError("ENGINE_UNAVAILABLE", str(e)) from e
         request = urllib.request.Request(
             f"{config.url}/acl/v1/parse",
             data=body,
@@ -405,16 +521,35 @@ class AclOcrParser:
                 return json.loads(response.read())
         except urllib.error.HTTPError as e:
             code, message = self._read_error(e)
+            if e.code >= 500:
+                raise AclUnavailableError(code, message) from e
             raise ParseError(f"[{code}] {message}") from e
         except urllib.error.URLError as e:
-            raise ParseError(
-                f"[ENGINE_UNAVAILABLE] ACL unreachable at {config.url}: "
-                f"{e.reason}",
+            if isinstance(e.reason, ValueError) or str(e.reason).startswith(
+                "unknown url type",
+            ):
+                raise ParseError(
+                    f"[ENGINE_UNAVAILABLE] Invalid PAPERLESS_ACL_URL "
+                    f"{config.url!r}: {e.reason}",
+                ) from e
+            raise AclUnavailableError(
+                "ENGINE_UNAVAILABLE",
+                f"ACL unreachable at {config.url}: {e.reason}",
             ) from e
         except (TimeoutError, ConnectionError) as e:
-            raise ParseError(
-                f"[OCR_TIMEOUT] ACL did not respond within "
-                f"{config.timeout_s}s",
+            raise AclUnavailableError(
+                "OCR_TIMEOUT",
+                f"ACL did not respond within {config.timeout_s}s",
+            ) from e
+        except http.client.HTTPException as e:
+            raise AclUnavailableError(
+                "ENGINE_UNAVAILABLE",
+                f"Malformed HTTP response from ACL ({type(e).__name__})",
+            ) from e
+        except (json.JSONDecodeError, UnicodeDecodeError) as e:
+            raise AclUnavailableError(
+                "INTERNAL",
+                f"ACL returned a non-JSON response: {e}",
             ) from e
 
     @staticmethod
@@ -436,7 +571,7 @@ class AclOcrParser:
         return self._text
 
     def get_date(self) -> datetime.datetime | None:
-        return None
+        return self._date
 
     def get_archive_path(self) -> Path | None:
         return self._archive_path
@@ -481,6 +616,8 @@ class AclOcrParser:
         document_path: Path,
         mime_type: str,
     ) -> list[MetadataEntry]:
+        if self._metadata is not None:
+            return self._metadata
         if mime_type != "application/pdf":
             return []
         try:

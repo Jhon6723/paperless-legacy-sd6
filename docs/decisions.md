@@ -39,3 +39,12 @@ La conmutación de configuración no exige reconstruir la imagen, pero cambiar `
 - El requisito general de esquemas JSON se adapta al 500 inesperado del legado: Django devuelve HTML genérico con DEBUG deshabilitado. Se valida esa representación y la ausencia de información sensible, sin modificar el contrato de producción para obtener un JSON artificial.
 - El plugin permanece instalado y deshabilitado solo en la suite para aislar SPA/API del pipeline OCR. Se comprueba el encolado real, no la ejecución Celery/OCR. La autenticación nativa de Paperless no acredita Keycloak.
 - El nuevo job HTTP es bloqueante en el stage test y usa la candidata por digest. Los reportes, límites, inventario de endpoints y comando reproducible están documentados en `README.md`.
+
+## RES-001: Fallback al parser nativo del legado
+
+- Estado: propuesto, pendiente de confirmación del equipo.
+- La restricción del Product Owner sobre el uso de Tesseract aplica al servicio OCR nuevo y no a este fallback del subsistema legado, que reutiliza el parser nativo de Paperless-ngx.
+- El índice de búsqueda de Paperless 3.2.1 es Tantivy; los documentos procesados por el camino legado siguen siendo buscables por el índice del monolito.
+- Los documentos procesados por el camino legado no pasan por el contrato ADR-0015 hacia ocr-service ni search-service. El evento de compatibilidad debe usar el marcador para completar metadatos y permisos.
+- Una URL mal formada en PAPERLESS_ACL_URL no activa el fallback; se trata como un error de configuración.
+- El marcador guarda upload_metadata (títulos, nombres y permisos) en el directorio de scratch del contenedor y debe borrarlo quien lo consuma.

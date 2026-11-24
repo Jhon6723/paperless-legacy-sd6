@@ -19,6 +19,10 @@ can be switched on, tuned, or switched off (rollback) without code changes:
 - PAPERLESS_ACL_SCORE: parser score, default 20 (beats the built-in 10).
   Set to 0, 'none' or 'off' to disable the plugin without uninstalling it,
   or to a lower value to control rollout.
+- PAPERLESS_ACL_FALLBACK: when enabled (the default), a failing ACL/OCR call
+  falls back to the native Paperless-ngx parser instead of aborting the
+  consume. The values 0, 'false', 'off', 'no' and 'none' (case-insensitive)
+  disable it and restore the fail-fast behaviour.
 """
 
 from __future__ import annotations
@@ -38,6 +42,7 @@ class AclConfig:
     oauth_client_secret: str | None
     oauth_scope: str
     oauth_refresh_margin_s: float
+    fallback_enabled: bool = True
 
     @property
     def enabled(self) -> bool:
@@ -55,6 +60,8 @@ class AclConfig:
             if raw_score in ("none", "off", "0")
             else int(raw_score)
         )
+        raw_fallback = os.environ.get("PAPERLESS_ACL_FALLBACK", "").strip().lower()
+        fallback_enabled = raw_fallback not in ("0", "false", "off", "no", "none")
         return cls(
             url=(os.environ.get("PAPERLESS_ACL_URL") or "").rstrip("/") or None,
             token=os.environ.get("PAPERLESS_ACL_TOKEN") or None,
@@ -72,4 +79,5 @@ class AclConfig:
             oauth_refresh_margin_s=float(
                 os.environ.get("PAPERLESS_ACL_OAUTH_REFRESH_MARGIN_S", "15")
             ),
+            fallback_enabled=fallback_enabled,
         )

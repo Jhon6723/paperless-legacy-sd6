@@ -14,6 +14,7 @@ def _env(monkeypatch, **overrides):
         "PAPERLESS_ACL_OAUTH_CLIENT_SECRET",
         "PAPERLESS_ACL_OAUTH_SCOPE",
         "PAPERLESS_ACL_OAUTH_REFRESH_MARGIN_S",
+        "PAPERLESS_ACL_FALLBACK",
     ):
         monkeypatch.delenv(key, raising=False)
     for key, value in overrides.items():
@@ -66,3 +67,29 @@ def test_token_and_timeout_parsed(monkeypatch):
     config = AclConfig.from_env()
     assert config.token == "secret"
     assert config.timeout_s == 120.0
+
+
+def test_fallback_enabled_by_default_and_when_empty(monkeypatch):
+    _env(monkeypatch)
+    assert AclConfig.from_env().fallback_enabled is True
+    _env(monkeypatch, PAPERLESS_ACL_FALLBACK="")
+    assert AclConfig.from_env().fallback_enabled is True
+
+
+def test_fallback_disabled_by_each_false_value(monkeypatch):
+    for value in ("0", "false", "off", "no", "none"):
+        _env(monkeypatch, PAPERLESS_ACL_FALLBACK=value)
+        assert AclConfig.from_env().fallback_enabled is False
+
+
+def test_fallback_enabled_by_true_value(monkeypatch):
+    _env(monkeypatch, PAPERLESS_ACL_FALLBACK="true")
+    assert AclConfig.from_env().fallback_enabled is True
+
+
+def test_fallback_ignores_case_and_surrounding_spaces(monkeypatch):
+    for value in ("FALSE", " Off ", "No", "  NONE  "):
+        _env(monkeypatch, PAPERLESS_ACL_FALLBACK=value)
+        assert AclConfig.from_env().fallback_enabled is False
+    _env(monkeypatch, PAPERLESS_ACL_FALLBACK="  TRUE  ")
+    assert AclConfig.from_env().fallback_enabled is True
