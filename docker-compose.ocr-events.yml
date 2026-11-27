@@ -10,6 +10,10 @@ services:
     command: []
     user: "${USERMAP_UID:-1000}:${USERMAP_GID:-1000}"
     restart: unless-stopped
+    # La imagen comparte el HEALTHCHECK del webserver (curl a :8000), que aqui
+    # no responde porque este proceso no es el servidor HTTP; se desactiva.
+    healthcheck:
+      disable: true
     depends_on:
       paperless-webserver:
         condition: service_healthy
