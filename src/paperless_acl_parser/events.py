@@ -103,7 +103,10 @@ def drain(directory, url):
             event = json.load(pending)
         publish(url, event)
         path.unlink()
-        logger.info("Published OcrCompleted message_id=%s", event["message_id"])
+        logger.info(
+            "event=ocr_completed_published message_id=%s",
+            event["message_id"],
+        )
 
 
 def main():
