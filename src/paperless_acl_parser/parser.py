@@ -46,6 +46,10 @@ from paperless_acl_parser import native_fallback
 from paperless_acl_parser.config import AclConfig
 from paperless_acl_parser.token_provider import TokenProviderError
 from paperless_acl_parser.token_provider import resolve_token
+from opentelemetry.trace import SpanKind
+from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
+
+from .tracing import get_acl_tracer
 
 if TYPE_CHECKING:
     from types import TracebackType
@@ -506,6 +510,31 @@ class AclOcrParser:
             }
 
     def _post_parse(self, config: AclConfig, payload: dict) -> dict:
+        with get_acl_tracer().start_as_current_span(
+            "Paperless ACL parse",
+            kind=SpanKind.CLIENT,
+        ) as span:
+            if self._correlation_id:
+                span.set_attribute("correlation_id", self._correlation_id)
+
+            trace_headers: dict[str, str] = {}
+            TraceContextTextMapPropagator().inject(trace_headers)
+            result = self._send_parse(config, payload, trace_headers)
+            span_context = span.get_span_context()
+            logger.info(
+                "event=acl_parse_completed correlation_id=%s trace_id=%s span_id=%s",
+                self._correlation_id,
+                f"{span_context.trace_id:032x}" if span_context.is_valid else "-",
+                f"{span_context.span_id:016x}" if span_context.is_valid else "-",
+            )
+            return result
+
+    def _send_parse(
+        self,
+        config: AclConfig,
+        payload: dict,
+        trace_headers: dict[str, str],
+    ) -> dict:
         body = json.dumps(payload).encode("utf-8")
         try:
             token = resolve_token(config)
@@ -518,6 +547,7 @@ class AclOcrParser:
             headers={
                 "content-type": "application/json",
                 "x-correlation-id": self._correlation_id or "",
+                **trace_headers,
                 **({"authorization": f"Bearer {token}"} if token else {}),
             },
         )
