@@ -2,7 +2,7 @@
 
 Repositorio del subsistema legado del Capstone: la imagen Docker extendida de Paperless-ngx y el plugin parser delgado (AclOcrParser) que delega el reconocimiento OCR en la Capa Anticorrupción (ACL) del microservicio OCR.
 
-Este repositorio contiene el plugin Python, la definición de la imagen del monolito y la configuración del publicador de eventos legados. Los microservicios modernos (ACL, OCR API, OCR Worker, RabbitMQ, MinIO, Keycloak, Kong) viven en el repositorio ocr-service del mismo grupo (12FA Factor I: cada codebase desplegable tiene su propio stack tecnológico).
+Este repositorio contiene el plugin Python, la definición de la imagen del monolito y la configuración del publicador de eventos legados. Los microservicios modernos y la orquestación del sistema se distribuyen en repositorios independientes del mismo grupo: ocr-service (API OCR, Worker, relay del outbox, RabbitMQ, MinIO, Keycloak, Kong y despliegue), acl-service (Capa Anticorrupción), search-service (API de búsqueda e indexador en Elasticsearch) y search-front-end (mini UI de búsqueda), siguiendo 12FA Factor I.
 
 ## Estructura
 
@@ -149,7 +149,10 @@ docker compose -f docker-compose.yml -f docker-compose.capstone.yml logs search-
 | Variable | Descripción | Defecto |
 | --- | --- | --- |
 | PAPERLESS_ACL_URL | URL base de la ACL | (vacío, deshabilita el plugin) |
-| PAPERLESS_ACL_TOKEN | Bearer token hacia la ACL (será sustituido por client credentials de Keycloak) | (vacío) |
+| PAPERLESS_ACL_OAUTH_TOKEN_URL | Endpoint de tokens OAuth2 de Keycloak para autenticar llamadas a la ACL (ADR-0012) | (vacío) |
+| PAPERLESS_ACL_OAUTH_CLIENT_ID / PAPERLESS_ACL_OAUTH_CLIENT_SECRET | Credenciales del cliente confidencial paperless-plugin (scope acl) | paperless-plugin / (vacío) |
+| PAPERLESS_ACL_OAUTH_SCOPE / PAPERLESS_ACL_OAUTH_REFRESH_MARGIN_S | Scope OAuth2 y margen de renovación anticipada en segundos | acl / 15 |
+| PAPERLESS_ACL_TOKEN | Fallback local/desarrollo con bearer estático cuando OAuth2 no está configurado | (vacío) |
 | PAPERLESS_ACL_SCORE | Score del parser | 20 |
 | PAPERLESS_ACL_FALLBACK | Fallback al parser nativo de Paperless-ngx cuando la ACL/OCR falla; false restaura el comportamiento fail-fast actual | true |
 | PAPERLESS_ACL_TIMEOUT | Timeout de la llamada síncrona (segundos) | 60 |
